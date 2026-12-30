@@ -90,13 +90,16 @@ func TestIgnoreStaleAndDuplicateSessions(t *testing.T) {
 	write("other.jsonl", now, meta+record(now.Add(-time.Minute), "task_complete"))
 	write("new.jsonl", now, meta+record(now, "task_started"))
 	write("stale.jsonl", now, record(now.Add(-time.Hour), "task_started"))
-	write("history.jsonl", now.Add(-time.Hour), record(now, "task_started"))
+	write("history.jsonl", now.Add(-time.Hour), record(now.Add(-time.Hour), "task_started"))
 	write("not-a-log.txt", now, record(now, "task_started"))
 	if s := r.scan(now); len(s.workers) != 1 || s.workers[0].ID != "abc" || s.workers[0].Finished {
 		t.Fatalf("unexpected snapshot: %+v", s)
 	}
 	if len(r.files) != 3 {
-		t.Fatalf("historical/non-rollout file opened: %v", r.files)
+		t.Fatalf("historical/non-rollout file kept active: %v", r.files)
+	}
+	if len(r.quiet) != 1 {
+		t.Fatalf("expected one quiet log, got %d", len(r.quiet))
 	}
 }
 
@@ -119,5 +122,43 @@ func TestLargeSessionAndTruncation(t *testing.T) {
 	writeLog(t, file, now, junk+"\n"+record(now, "task_complete"))
 	if s := r.scan(now); len(s.workers) != 1 || !s.workers[0].Finished {
 		t.Fatalf("did not recover from oversized append: %+v", s)
+	}
+}
+
+func TestActiveRolloutWithStaleFileTime(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	old := now.Add(-8 * time.Hour)
+	r := logReader{root: t.TempDir()}
+	file := filepath.Join(r.root, "rollout-abc.jsonl")
+	writeLog(t, file, old, meta+record(now, "task_started"))
+	check := func(at time.Time, want string) {
+		t.Helper()
+		s := r.scan(at)
+		if want == "" && len(s.workers) == 0 {
+			return
+		}
+		if len(s.workers) != 1 || s.workers[0].ID != "abc" || s.workers[0].Activity != want {
+			t.Fatalf("want %q, got %+v", want, s)
+		}
+	}
+	check(now, "thinking")
+	check(now.Add(time.Second), "thinking")
+	check(now.Add(idleLimit), "")
+	later := now.Add(2 * idleLimit)
+	writeLog(t, file, old, record(later, "user_message"))
+	check(later, "reading task")
+	writeLog(t, file, old, record(later, "task_complete"))
+	check(later, "finish")
+	check(later.Add(idleLimit), "")
+}
+
+func TestStaleFileTimeWithLargeLastRecord(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	r := logReader{root: t.TempDir()}
+	file := filepath.Join(r.root, "rollout-abc.jsonl")
+	large := strings.Replace(record(now, "task_started"), "}}", `,"extra":"`+strings.Repeat("x", 16<<10)+`"}}`, 1)
+	writeLog(t, file, now.Add(-time.Hour), meta+large)
+	if s := r.scan(now); len(s.workers) != 1 || s.workers[0].Activity != "thinking" {
+		t.Fatalf("large final event lost: %+v", s)
 	}
 }

@@ -91,6 +91,7 @@ func readAt(f *os.File, offset, length int64) ([]byte, error) {
 type logReader struct {
 	root   string
 	files  map[string]cursor
+	quiet  map[string]int64
 	titles titleIndex
 }
 
@@ -99,12 +100,37 @@ type snapshot struct {
 	notice  string
 }
 
+// On Windows, an open rollout can grow for hours without its modification
+// time advancing. Probe a small tail once before treating it as historical.
+// If the last record is too big or incomplete, let refresh handle it.
+func quietTail(path string, size int64, now time.Time) (bool, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer file.Close()
+	length := min(size, 8<<10)
+	data, err := readAt(file, size-length, length)
+	if err != nil {
+		return false, err
+	}
+	data = bytes.TrimSpace(data)
+	last := data[bytes.LastIndexByte(data, '\n')+1:]
+	var row struct {
+		Timestamp time.Time `json:"timestamp"`
+	}
+	if json.Unmarshal(last, &row) != nil || row.Timestamp.IsZero() {
+		return false, nil
+	}
+	return now.Sub(row.Timestamp) >= idleLimit, nil
+}
+
 func (r *logReader) scan(now time.Time) snapshot {
 	var result snapshot
 	recent := make(map[string]cursor)
+	quiet := make(map[string]int64, len(r.quiet))
 	byID := make(map[string]worker)
-	// Old threads can be resumed in place. Check mtimes even in old date
-	// directories, but never open historical files that have gone quiet.
+	// Continue tracking sizes in old date directories for resumed threads.
 	err := filepath.WalkDir(r.root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if path == r.root {
@@ -128,12 +154,33 @@ func (r *logReader) scan(now time.Time) snapshot {
 			}
 			return nil
 		}
-		if now.Sub(info.ModTime()) >= idleLimit {
-			return nil
+		c, tracked := r.files[path]
+		stale := now.Sub(info.ModTime()) >= idleLimit
+		if stale && !tracked {
+			size, seen := r.quiet[path]
+			if !seen {
+				cold, err := quietTail(path, info.Size(), now)
+				if err != nil {
+					if !errors.Is(err, os.ErrNotExist) {
+						result.notice = "some logs unreadable"
+					}
+					return nil
+				}
+				if cold {
+					quiet[path] = info.Size()
+					return nil
+				}
+			} else if size == info.Size() {
+				quiet[path] = size
+				return nil
+			}
 		}
-		c := r.files[path]
 		if err := c.refresh(path, info); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, io.EOF) {
 			result.notice = "some logs unreadable"
+		}
+		if stale && now.Sub(c.Updated) >= idleLimit && c.info != nil && c.info.Size() == info.Size() {
+			quiet[path] = info.Size()
+			return nil
 		}
 		recent[path] = c
 		if !c.Updated.IsZero() && now.Sub(c.Updated) < idleLimit && c.Updated.After(byID[c.ID].Updated) {
@@ -147,6 +194,7 @@ func (r *logReader) scan(now time.Time) snapshot {
 		result.notice = "cannot read sessions"
 	}
 	r.files = recent
+	r.quiet = quiet
 	if len(byID) > 0 {
 		r.titles.refresh(filepath.Join(r.root, "..", "session_index.jsonl"))
 	}
